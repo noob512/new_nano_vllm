@@ -8,7 +8,7 @@ from itertools import accumulate
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
-from nanovllm.models.qwen3 import Qwen3ForCausalLM
+from nanovllm.models import build_model
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
@@ -48,7 +48,7 @@ class ModelRunner:
             raise ValueError("Set dtype or torch_dtype in the model config")
         torch.set_default_dtype(model_dtype)
         torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config)
+        self.model = build_model(config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
         self.requests: dict[int, CachedRequestState] = {}
@@ -132,6 +132,11 @@ class ModelRunner:
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * torch.get_default_dtype().itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        if self.world_size > 1:
+            # A physical page ID must be valid on every TP/EP rank.
+            capacity = torch.tensor(config.num_kvcache_blocks, device="cuda", dtype=torch.int64)
+            dist.all_reduce(capacity, op=dist.ReduceOp.MIN)
+            config.num_kvcache_blocks = capacity.item()
         assert config.num_kvcache_blocks > 0
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
         layer_id = 0
