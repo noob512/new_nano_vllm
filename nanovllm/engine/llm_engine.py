@@ -9,12 +9,14 @@ from nanovllm.config import Config
 from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
-from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.engine.scheduler_output import get_scheduled_starts
 
 
 class LLMEngine:
 
     def __init__(self, model, **kwargs):
+        from nanovllm.engine.model_runner import ModelRunner
+
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
@@ -47,12 +49,24 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
-        seqs, is_prefill = self.scheduler.schedule()
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids, is_prefill)
-        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
-        return outputs, num_tokens
+        plan = self.scheduler.schedule()
+        starts = get_scheduled_starts(plan)
+        num_decode_tokens = 0
+        for req_id, q_len in plan.num_scheduled_tokens.items():
+            seq = self.scheduler.requests[req_id]
+            start = starts[req_id]
+            if (
+                q_len == 1
+                and start >= seq.num_prompt_tokens
+                and start + q_len == len(seq)
+            ):
+                num_decode_tokens += q_len
+        num_prefill_tokens = plan.total_num_scheduled_tokens - num_decode_tokens
+
+        model_output = self.model_runner.call("execute_model", plan)
+        assert model_output is not None  # Engine consumes rank 0 output.
+        outputs = self.scheduler.update_from_output(plan, model_output)
+        return outputs, num_prefill_tokens, num_decode_tokens
 
     def is_finished(self):
         return self.scheduler.is_finished()
@@ -69,14 +83,12 @@ class LLMEngine:
         for prompt, sp in zip(prompts, sampling_params):
             self.add_request(prompt, sp)
         outputs = {}
-        prefill_throughput = decode_throughput = 0.
         while not self.is_finished():
             t = perf_counter()
-            output, num_tokens = self.step()
-            if num_tokens > 0:
-                prefill_throughput = num_tokens / (perf_counter() - t)
-            else:
-                decode_throughput = -num_tokens / (perf_counter() - t)
+            output, prefill_tokens, decode_tokens = self.step()
+            elapsed = perf_counter() - t
+            prefill_throughput = prefill_tokens / elapsed
+            decode_throughput = decode_tokens / elapsed
             pbar.set_postfix({
                 "Prefill": f"{int(prefill_throughput)}tok/s",
                 "Decode": f"{int(decode_throughput)}tok/s",

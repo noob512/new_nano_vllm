@@ -97,7 +97,7 @@ class BlockManager:
             block.ref_count -= 1
             if block.ref_count == 0:
                 self._deallocate_block(block_id)
-        seq.num_cached_tokens = 0
+        seq.num_computed_tokens = 0
         seq.block_table.clear()
 
     def can_append(self, seq: Sequence) -> bool:
@@ -108,11 +108,73 @@ class BlockManager:
             seq.block_table.append(self._allocate_block())
 
     def hash_blocks(self, seq: Sequence):
-        start = seq.num_cached_tokens // self.block_size
-        end = (seq.num_cached_tokens + seq.num_scheduled_tokens) // self.block_size
+        start = seq.num_computed_tokens // self.block_size
+        end = (seq.num_computed_tokens + seq.num_scheduled_tokens) // self.block_size
         if start == end: return
         h = self.blocks[seq.block_table[start - 1]].hash if start > 0 else -1
         for i in range(start, end):
+            block = self.blocks[seq.block_table[i]]
+            token_ids = seq.block(i)
+            h = self.compute_hash(token_ids, h)
+            block.update(h, token_ids)
+            self.hash_to_block_id[h] = block.block_id
+
+    def allocate_slots(
+        self,
+        seq: Sequence,
+        num_new_tokens: int,
+        computed_block_ids: tuple[int, ...] = (),
+    ) -> tuple[int, ...] | None:
+        existing_blocks = len(seq.block_table)
+        if existing_blocks:
+            assert not computed_block_ids
+            start = seq.num_computed_tokens
+        else:
+            start = len(computed_block_ids) * self.block_size
+            existing_blocks = len(computed_block_ids)
+
+        end = start + num_new_tokens
+        assert 0 <= start < end <= len(seq)
+        required_blocks = (end + self.block_size - 1) // self.block_size
+        num_new_blocks = max(0, required_blocks - existing_blocks)
+        num_free_hits = sum(
+            self.blocks[block_id].ref_count == 0 for block_id in computed_block_ids
+        )
+        if len(self.free_block_ids) < num_new_blocks + num_free_hits:
+            return None
+
+        old_table_len = len(seq.block_table)
+        for block_id in computed_block_ids:
+            block = self.blocks[block_id]
+            if block.ref_count == 0:
+                self.free_block_ids.remove(block_id)
+                self.used_block_ids.add(block_id)
+            block.ref_count += 1
+            seq.block_table.append(block_id)
+        for _ in range(num_new_blocks):
+            seq.block_table.append(self._allocate_block())
+        return tuple(seq.block_table[old_table_len:])
+
+    def get_computed_blocks(self, seq: Sequence) -> tuple[int, ...]:
+        h = -1
+        block_ids = []
+        for i in range(seq.num_blocks - 1):
+            token_ids = seq.block(i)
+            h = self.compute_hash(token_ids, h)
+            block_id = self.hash_to_block_id.get(h)
+            if block_id is None or self.blocks[block_id].token_ids != token_ids:
+                break
+            block_ids.append(block_id)
+        return tuple(block_ids)
+
+    def cache_blocks(self, seq: Sequence, start: int, end: int):
+        first_block = start // self.block_size
+        stop_block = end // self.block_size
+        if first_block == stop_block:
+            return
+
+        h = self.blocks[seq.block_table[first_block - 1]].hash if first_block else -1
+        for i in range(first_block, stop_block):
             block = self.blocks[seq.block_table[i]]
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)

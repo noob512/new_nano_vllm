@@ -3,6 +3,8 @@ import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
+from dataclasses import dataclass
+from itertools import accumulate
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
@@ -10,7 +12,22 @@ from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
+from nanovllm.engine.scheduler_output import SchedulerOutput
+from nanovllm.engine.model_runner_output import ModelRunnerOutput
 
+@dataclass
+class CachedRequestState:
+    token_ids: list[int]
+    num_prompt_tokens: int
+    temperature: float
+    block_ids: list[int]
+    num_computed_tokens: int
+
+@dataclass
+class ScheduledRequest:
+    token_ids: list[int]
+    start: int
+    block_ids: list[int]
 
 class ModelRunner:
 
@@ -26,11 +43,15 @@ class ModelRunner:
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.dtype)
+        model_dtype = getattr(hf_config, "dtype", None) or getattr(hf_config, "torch_dtype", None)
+        if model_dtype is None:
+            raise ValueError("Set dtype or torch_dtype in the model config")
+        torch.set_default_dtype(model_dtype)
         torch.set_default_device("cuda")
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
+        self.requests: dict[int, CachedRequestState] = {}
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -109,7 +130,7 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
+        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * torch.get_default_dtype().itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
@@ -120,76 +141,70 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
 
-    def prepare_block_tables(self, seqs: list[Sequence]):
-        max_len = max(len(seq.block_table) for seq in seqs)
-        block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
-        block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        return block_tables
+    def prepare_block_tables(self, batch: list[ScheduledRequest]):
+        max_len = max(len(request.block_ids) for request in batch)
+        block_tables = [
+            request.block_ids + [-1] * (max_len - len(request.block_ids))
+            for request in batch
+        ]
+        return torch.tensor(block_tables, dtype=torch.int32, device="cpu", pin_memory=True).cuda(non_blocking=True)
 
-    def prepare_prefill(self, seqs: list[Sequence]):
-        input_ids = []
-        positions = []
-        cu_seqlens_q = [0]
-        cu_seqlens_k = [0]
-        max_seqlen_q = 0
-        max_seqlen_k = 0
-        slot_mapping = []
-        block_tables = None
-        for seq in seqs:
-            start = seq.num_cached_tokens
-            seqlen_q = seq.num_scheduled_tokens
-            end = start + seqlen_q
-            seqlen_k = end
-            input_ids.extend(seq[start:end])
-            positions.extend(range(start, end))
-            cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
-            cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
-            max_seqlen_q = max(seqlen_q, max_seqlen_q)
-            max_seqlen_k = max(seqlen_k, max_seqlen_k)
-            if not seq.block_table:    # warmup
-                continue
-            start_block = start // self.block_size
-            end_block = (end + self.block_size - 1) // self.block_size
-            for i in range(start_block, end_block):
-                slot_start = seq.block_table[i] * self.block_size
-                if i == start_block:
-                    slot_start += start % self.block_size
-                if i != end_block - 1:
-                    slot_end = seq.block_table[i] * self.block_size + self.block_size
-                else:
-                    slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
-                slot_mapping.extend(range(slot_start, slot_end))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
-            block_tables = self.prepare_block_tables(seqs)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
-        return input_ids, positions
-
-    def prepare_decode(self, seqs: list[Sequence]):
+    def prepare_inputs(self, batch: list[ScheduledRequest], use_varlen: bool):
         input_ids = []
         positions = []
         slot_mapping = []
         context_lens = []
-        for seq in seqs:
-            input_ids.append(seq.last_token)
-            positions.append(len(seq) - 1)
-            context_lens.append(len(seq))
-            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        block_tables = self.prepare_block_tables(seqs)
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
+        block_size = self.block_size
+        for request in batch:
+            start = request.start
+            end = start + len(request.token_ids)
+            input_ids.extend(request.token_ids)
+            positions.extend(range(start, end))
+            context_lens.append(end)
+            if not request.block_ids:    # warmup
+                continue
+            for block_idx in range(start // block_size, (end - 1) // block_size + 1):
+                block_start = block_idx * block_size
+                slot_start = request.block_ids[block_idx] * block_size
+                first_slot = slot_start + max(start - block_start, 0)
+                last_slot = slot_start + min(end - block_start, block_size)
+                slot_mapping.extend(range(first_slot, last_slot))
+
+        block_tables = None
+        if not use_varlen or sum(context_lens) > len(input_ids):
+            block_tables = self.prepare_block_tables(batch)
+
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, device="cpu", pin_memory=True).cuda(non_blocking=True)
+        positions = torch.tensor(positions, dtype=torch.int64, device="cpu", pin_memory=True).cuda(non_blocking=True)
+        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, device="cpu", pin_memory=True).cuda(non_blocking=True)
+
+        if use_varlen:
+            query_lens = [len(request.token_ids) for request in batch]
+            cu_seqlens_q = torch.tensor(
+                list(accumulate(query_lens, initial=0)), dtype=torch.int32, device="cpu", pin_memory=True
+            ).cuda(non_blocking=True)
+            cu_seqlens_k = torch.tensor(
+                list(accumulate(context_lens, initial=0)), dtype=torch.int32, device="cpu", pin_memory=True
+            ).cuda(non_blocking=True)
+            set_context(
+                True,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max(query_lens, default=0),
+                max_seqlen_k=max(context_lens, default=0),
+                slot_mapping=slot_mapping,
+                block_tables=block_tables,
+            )
+        else:
+            context_lens = torch.tensor(
+                context_lens, dtype=torch.int32, device="cpu", pin_memory=True
+            ).cuda(non_blocking=True)
+            set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = [seq.temperature for seq in seqs]
-        temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
+        temperatures = torch.tensor(temperatures, dtype=torch.float32, device="cpu", pin_memory=True).cuda(non_blocking=True)
         return temperatures
 
     @torch.inference_mode()
@@ -211,13 +226,121 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
+    def _update_states(self, output: SchedulerOutput) -> None:
+        for req_id in output.finished_req_ids:
+            self.requests.pop(req_id, None)
+        for req_id in output.preempted_req_ids:
+            state = self.requests[req_id]
+            state.block_ids.clear()
+            state.num_computed_tokens = 0
+
+        for data in output.scheduled_new_reqs:
+            assert data.req_id not in self.requests
+            self.requests[data.req_id] = CachedRequestState(
+                token_ids=list(data.prompt_token_ids),
+                num_prompt_tokens=len(data.prompt_token_ids),
+                temperature=data.temperature,
+                block_ids=list(data.block_ids),
+                num_computed_tokens=data.num_computed_tokens,
+            )
+
+        cached = output.scheduled_cached_reqs
+        for req_id, tokens, blocks, start, num_outputs in zip(
+            cached.req_ids,
+            cached.new_token_ids,
+            cached.new_block_ids,
+            cached.num_computed_tokens,
+            cached.num_output_tokens,
+            strict=True,
+        ):
+            state = self.requests[req_id]
+            if req_id in cached.resumed_req_ids:
+                assert blocks is not None
+                state.token_ids = list(cached.all_token_ids[req_id])
+                state.block_ids = list(blocks)
+            else:
+                state.token_ids.extend(tokens)
+                state.block_ids.extend(blocks or ())
+            state.num_computed_tokens = start
+            assert len(state.token_ids) == state.num_prompt_tokens + num_outputs
+
+    @torch.inference_mode()
+    def execute_model(self, output: SchedulerOutput) -> ModelRunnerOutput | None:
+        self._update_states(output)
+        if output.total_num_scheduled_tokens == 0:
+            if self.rank == 0:
+                return ModelRunnerOutput([], {}, [])
+            return None
+
+        batch: list[ScheduledRequest] = []
+        use_varlen = False
+        sample_rows: list[int] = []
+        sample_temperatures: list[float] = []
+        for row, (req_id, q_len) in enumerate(output.num_scheduled_tokens.items()):
+            state = self.requests[req_id]
+            start = state.num_computed_tokens
+            end = start + q_len
+            reaches_end = end == len(state.token_ids)
+            batch.append(ScheduledRequest(state.token_ids[start:end], start, state.block_ids))
+
+            if reaches_end:
+                sample_rows.append(row)
+                sample_temperatures.append(state.temperature)
+            if q_len != 1 or start < state.num_prompt_tokens or not reaches_end:
+                use_varlen = True
+
+        try:
+            input_ids, positions = self.prepare_inputs(batch, use_varlen)
+            logits = self.run_model(input_ids, positions, use_varlen)
+            if self.rank != 0:
+                return None
+
+            sampled_token_ids: list[list[int]] = [[] for _ in batch]
+            if sample_rows:
+                assert logits is not None
+                row_indices = torch.tensor(
+                    sample_rows, dtype=torch.long, device=logits.device
+                )
+                temperatures = torch.tensor(
+                    sample_temperatures,
+                    dtype=torch.float32,
+                    device=logits.device,
+                )
+                samples = self.sampler(
+                    logits.index_select(0, row_indices), temperatures
+                ).tolist()
+                for row, token_id in zip(sample_rows, samples, strict=True):
+                    sampled_token_ids[row] = [token_id]
+
+            req_ids = list(output.num_scheduled_tokens)
+            return ModelRunnerOutput(
+                req_ids=req_ids,
+                req_id_to_index={req_id: row for row, req_id in enumerate(req_ids)},
+                sampled_token_ids=sampled_token_ids,
+            )
+        finally:
+            reset_context()
+
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
-        reset_context()
-        return token_ids
+        batch: list[ScheduledRequest] = []
+        for seq in seqs:
+            if is_prefill:
+                start = getattr(seq, "num_cached_tokens", None)
+                if start is None:
+                    start = seq.num_computed_tokens
+                token_ids = seq[start:start + seq.num_scheduled_tokens]
+            else:
+                start = len(seq) - 1
+                token_ids = [seq.last_token]
+            batch.append(ScheduledRequest(token_ids, start, seq.block_table))
+
+        try:
+            input_ids, positions = self.prepare_inputs(batch, is_prefill)
+            temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+            logits = self.run_model(input_ids, positions, is_prefill)
+            return self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        finally:
+            reset_context()
 
     @torch.inference_mode()
     def capture_cudagraph(self):
@@ -227,11 +350,12 @@ class ModelRunner:
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
         input_ids = torch.zeros(max_bs, dtype=torch.int64)
         positions = torch.zeros(max_bs, dtype=torch.int64)
-        slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
+        slot_mapping = torch.full((max_bs,), -1, dtype=torch.int32)
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        buckets = [1, 2, 4, 8, *range(16, max_bs, 16)]
+        self.graph_bs = [bs for bs in buckets if bs < max_bs] + [max_bs]
         self.graphs = {}
         self.graph_pool = None
 
