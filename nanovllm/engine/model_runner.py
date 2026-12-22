@@ -132,26 +132,67 @@ class ModelRunner:
     def allocate_kv_cache(self):
         config = self.config
         hf_config = config.hf_config
+
+        # 1. 查询当前 GPU 的显存使用情况
         free, total = torch.cuda.mem_get_info()
         used = total - free
+        # 获取 PyTorch 分配器记录的峰值显存与当前已分配显存（单位：字节）
+        # (peak - current) 用于预留模型前向推理时可能产生的临时激活值显存开销
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+
+        # 2. 计算当前 TP/EP rank 上单个 KV Cache 块（Block/Page）占用的字节数
+        # 每个 rank 只负责存储一部分 KV 头（按 world_size 均分）
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * torch.get_default_dtype().itemsize
+        # 单个 block 大小 = 2(K和V) * 层数 * 块内token数 * 本地KV头数 * 头维度 * 数据类型字节数
+        block_bytes = (
+            2
+            * hf_config.num_hidden_layers
+            * self.block_size
+            * num_kv_heads
+            * head_dim
+            * torch.get_default_dtype().itemsize
+        )
+
+        # 3. 计算当前 GPU 可分配的 KV Cache 块数量
+        # 可用预算 = 总显存 * 利用率上限 - 当前总已用显存 - 预留峰值激活开销(peak - current)
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+
+        # 4. 多卡并行时，对所有 rank 的可用块数量取最小值（All-Reduce MIN）
+        # 确保同一个物理块 ID（Page ID）在所有 TP/EP rank 上都是合法且存在的
         if self.world_size > 1:
-            # A physical page ID must be valid on every TP/EP rank.
             capacity = torch.tensor(config.num_kvcache_blocks, device="cuda", dtype=torch.int64)
             dist.all_reduce(capacity, op=dist.ReduceOp.MIN)
             config.num_kvcache_blocks = capacity.item()
+
+        # 5. 如果配置了 GPU KV 块上限（通常用于测试/调试），则取二者较小值
         if config.kv_gpu_block_cap:
             config.num_kvcache_blocks = min(config.num_kvcache_blocks, config.kv_gpu_block_cap)
+
+        # 确保至少能分配出 1 个 KV Cache 块
         assert config.num_kvcache_blocks > 0
+
+        # 6. 根据全局 CPU 卸载字节预算（kv_offload_bytes）计算可卸载的 CPU KV 块数
+        # 因为 kv_offload_bytes 是所有 rank 的总和，而一个完整的逻辑 KV 块跨越了所有 rank，
+        # 所以需要除以 (单个 rank 的 block_bytes * world_size)
         config.cpu_kv_blocks = config.kv_offload_bytes // (block_bytes * self.world_size)
+        # 如果开启了卸载但预算连 1 个完整跨卡 KV 块都放不下，则直接报错
         if config.kv_offload_bytes and not config.cpu_kv_blocks:
             raise ValueError("Host budget cannot hold one full KV block across TP ranks")
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+
+        # 7. 在当前设备上一次性连续分配完整的 KV Cache 张量
+        # 形状: [2 (K/V), 层数, GPU块总数, 块大小, 本地KV头数, 头维度]
+        self.kv_cache = torch.empty(
+            2,
+            hf_config.num_hidden_layers,
+            config.num_kvcache_blocks,
+            self.block_size,
+            num_kv_heads,
+            head_dim,
+        )
+
+        # 8. 将连续的 KV Cache 按层切片视图（View）绑定到模型中对应的 Attention 模块上
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
@@ -295,60 +336,91 @@ class ModelRunner:
         return result
 
     def _execute_batch(self, output: SchedulerOutput) -> ModelRunnerOutput | None:
-        self._update_states(output)
-        if output.total_num_scheduled_tokens == 0:
-            if self.rank == 0:
-                return ModelRunnerOutput([], {}, [])
-            return None
+            # 1. 根据调度器输出同步更新 worker 本地缓存的请求状态
+            #    （包括新增请求、恢复请求、追加新 token、更新 block_table、清理已完成/被抢占请求等）
+            self._update_states(output)
 
-        batch: list[ScheduledRequest] = []
-        use_varlen = False
-        sample_rows: list[int] = []
-        sample_temperatures: list[float] = []
-        for row, (req_id, q_len) in enumerate(output.num_scheduled_tokens.items()):
-            state = self.requests[req_id]
-            start = state.num_computed_tokens
-            end = start + q_len
-            reaches_end = end == len(state.token_ids)
-            batch.append(ScheduledRequest(state.token_ids[start:end], start, state.block_ids))
-
-            if reaches_end:
-                sample_rows.append(row)
-                sample_temperatures.append(state.temperature)
-            if q_len != 1 or start < state.num_prompt_tokens or not reaches_end:
-                use_varlen = True
-
-        try:
-            input_ids, positions = self.prepare_inputs(batch, use_varlen)
-            logits = self.run_model(input_ids, positions, use_varlen)
-            if self.rank != 0:
+            # 2. 若本步没有需要计算的 token（空批次），直接提前返回
+            #    （仅 rank 0 需要返回空的 ModelRunnerOutput 给主调度循环，其余 rank 返回 None）
+            if output.total_num_scheduled_tokens == 0:
+                if self.rank == 0:
+                    return ModelRunnerOutput([], {}, [])
                 return None
 
-            sampled_token_ids: list[list[int]] = [[] for _ in batch]
-            if sample_rows:
-                assert logits is not None
-                row_indices = torch.tensor(
-                    sample_rows, dtype=torch.long, device=logits.device
-                )
-                temperatures = torch.tensor(
-                    sample_temperatures,
-                    dtype=torch.float32,
-                    device=logits.device,
-                )
-                samples = self.sampler(
-                    logits.index_select(0, row_indices), temperatures
-                ).tolist()
-                for row, token_id in zip(sample_rows, samples, strict=True):
-                    sampled_token_ids[row] = [token_id]
+            # 3. 遍历本步所有被调度的请求，组装模型前向计算所需的 batch 与采样元信息
+            batch: list[ScheduledRequest] = []
+            # 是否需要走变长（varlen / FlashAttention varlen）前向路径；
+            # 只有当本步所有请求都处于纯单步 Decode 状态时，才能走定长快速路径（use_varlen=False）
+            use_varlen = False
+            # 记录本步需要执行采样的请求行号（batch 下标）及对应的采样温度
+            sample_rows: list[int] = []
+            sample_temperatures: list[float] = []
 
-            req_ids = list(output.num_scheduled_tokens)
-            return ModelRunnerOutput(
-                req_ids=req_ids,
-                req_id_to_index={req_id: row for row, req_id in enumerate(req_ids)},
-                sampled_token_ids=sampled_token_ids,
-            )
-        finally:
-            reset_context()
+            for row, (req_id, q_len) in enumerate(output.num_scheduled_tokens.items()):
+                state = self.requests[req_id]
+                start = state.num_computed_tokens
+                end = start + q_len
+                # 判断本步计算结束时，是否正好到达该请求当前已知 token 序列的末尾
+                # （如果是 chunked prefill 的中间块，reaches_end 为 False，此时不需要采样新 token）
+                reaches_end = end == len(state.token_ids)
+                batch.append(
+                    ScheduledRequest(state.token_ids[start:end], start, state.block_ids)
+                )
+
+                # 只有推进到序列末尾的请求，才需要在本步计算完 logits 后采样下一个 token
+                if reaches_end:
+                    sample_rows.append(row)
+                    sample_temperatures.append(state.temperature)
+
+                # 满足以下任一条件即说明不是纯单步 Decode，必须启用变长路径：
+                # - q_len != 1（包含 prefill 或多 token 步进）
+                # - start < state.num_prompt_tokens（仍处于 prompt 处理阶段）
+                # - not reaches_end（未到达序列末尾）
+                if q_len != 1 or start < state.num_prompt_tokens or not reaches_end:
+                    use_varlen = True
+
+            # 4. 准备输入张量、执行模型前向计算并在 rank 0 上完成采样
+            try:
+                # 拼接 input_ids、计算 positions，并设置前向计算上下文（如 cu_seqlens、slot_mapping 等）
+                input_ids, positions = self.prepare_inputs(batch, use_varlen)
+                # 执行模型前向推理，得到各请求末尾位置的 logits
+                logits = self.run_model(input_ids, positions, use_varlen)
+
+                # 非 rank 0 的 worker 只参与并行前向计算，不负责采样和汇总输出
+                if self.rank != 0:
+                    return None
+
+                # 预先为 batch 中每个请求准备空的输出 token 列表
+                # （未到达末尾的 chunked prefill 请求会保持空列表 []）
+                sampled_token_ids: list[list[int]] = [[] for _ in batch]
+                if sample_rows:
+                    assert logits is not None
+                    row_indices = torch.tensor(
+                        sample_rows, dtype=torch.long, device=logits.device
+                    )
+                    temperatures = torch.tensor(
+                        sample_temperatures,
+                        dtype=torch.float32,
+                        device=logits.device,
+                    )
+                    # 只筛选出需要采样的行送入 sampler，按各自温度采样出下一个 token ID
+                    samples = self.sampler(
+                        logits.index_select(0, row_indices), temperatures
+                    ).tolist()
+                    # 将采样结果按原始行号回填到 sampled_token_ids 中
+                    for row, token_id in zip(sample_rows, samples, strict=True):
+                        sampled_token_ids[row] = [token_id]
+
+                # 构建并返回本步的推理结果，附带 req_id 到输出列表下标的映射
+                req_ids = list(output.num_scheduled_tokens)
+                return ModelRunnerOutput(
+                    req_ids=req_ids,
+                    req_id_to_index={req_id: row for row, req_id in enumerate(req_ids)},
+                    sampled_token_ids=sampled_token_ids,
+                )
+            finally:
+                # 无论前向计算或采样是否发生异常，都确保重置全局前向计算上下文，避免污染下一步
+                reset_context()
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         batch: list[ScheduledRequest] = []

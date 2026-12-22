@@ -23,9 +23,21 @@ class Config:
     num_kvcache_blocks: int = -1  # KV Cache 块数量，-1 表示由引擎根据剩余显存自动计算
     expert_parallel_size: int = 1  # 专家并行大小 (EP)，即切分 MoE 专家的 GPU 数量
     moe_backend: str = "cuda"  # MoE 计算后端："cuda"（融合 kernel）或 "torch"（纯 PyTorch 参考实现）
+# 卸载到 CPU 内存的 KV Cache 总容量上限（单位：字节）。
+    # 该数值为所有张量并行（TP, Tensor Parallel）rank 的总和，设置为 0 表示关闭 KV Cache 卸载功能。
     kv_offload_bytes: int = 0            # all TP ranks together, 0 = off
+
+    # 是否仅卸载 Prompt（输入提示词 / Prefill 阶段）产生的 KV Cache。
+    # 若为 True，则只卸载输入上下文的 KV Cache（通常适合长上下文/多轮对话前缀复用场景）；
+    # 若为 False，则 Decode 阶段新生成的 KV Cache 也会一并参与卸载。
     offload_prompt_only: bool = True
+
+    # 强制限制 GPU 上可保留的 KV Cache 块（Block）数量上限（仅用于测试或调试）。
+    # 设置为 0 表示由引擎根据可用显存自动计算分配。
     kv_gpu_block_cap: int = 0            # test only, 0 = automatic
+
+    # 根据 kv_offload_bytes 及单个 KV 块大小在初始化后（如 __post_init__ 中）自动计算出的 CPU KV Cache 块总数量。
+    # 禁止通过构造函数直接传入（init=False），默认值为 0。
     cpu_kv_blocks: int = field(init=False, default=0)
 
     def __post_init__(self):

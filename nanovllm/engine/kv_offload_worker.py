@@ -78,19 +78,31 @@ class CPUOffloadingWorker:
 
     def before(self, meta):
         """
-        在当前推理步（forward）开始前调用：
-        1. 提交上一步延迟（deferred）的 Store 任务（此时上一步的 KV 已写入 GPU）。
-        2. 处理 flush 列表：让当前计算流和 H2D 流等待冲突的旧 Store 完成，防止覆写未拷完的 GPU 块。
-        3. 提交本步需要执行的 Load（Host -> GPU）任务。
+        在当前推理步（forward）开始前调用，负责同步与提交异步 KV Cache 传输任务：
+        1. 提交上一步延迟（deferred）的 Store（GPU -> CPU）任务（此时上一步的 KV Cache 已写入 GPU）。
+        2. 处理 flush 列表：让当前计算流和 H2D 加载流等待即将被覆写/复用的旧 Store 任务完成，防止数据竞争。
+        3. 提交本步需要执行的 Load（CPU -> GPU）任务。
         """
-        # Submit last step's stores only after its KV writes.
+        # 1. 提交上一步遗留的 Store（GPU -> Host）任务
+        #    延迟到这一步再提交，是因为上一步的模型前向计算必须先完成并把 KV 写入 GPU，
+        #    此时发起 D2H（Device-to-Host）拷贝才能确保读到的是完整有效的 KV 数据
         for job in self.deferred:
             self.submit(job, store=True)
+        # 清空延迟队列，避免重复提交
         self.deferred = ()
+
+        # 2. 处理需要刷新（flush）的旧 Store 任务（防止写后读/写覆盖冲突）
+        #    当某些 GPU 物理块在本步即将被重新分配写入，而它们对应的旧 Store（D2H）拷贝可能还没完成时，
+        #    通过 CUDA Event 在流之间建立同步依赖：
         for jid in meta.jobs_to_flush:
             event = self.events[jid]
+            # 让当前计算流等待该 Store 任务完成，避免模型前向计算提前覆写还未拷完的 GPU 块
             torch.cuda.current_stream(self.device).wait_event(event)
+            # 让 H2D（Host-to-Device）流也等待该 Store 任务完成，避免新的 Load 任务覆写同一批 GPU 块
             self.h2d.wait_event(event)
+
+        # 3. 提交本步所有需要从 CPU 加载回 GPU 的 Load（Host -> GPU）任务
+        #    （通常在单独的 H2D 流上异步执行）
         for job in meta.loads:
             self.submit(job, store=False)
 

@@ -101,9 +101,24 @@ class SchedulerOutput:
     offload: OffloadMeta = OffloadMeta()
 
 def get_scheduled_starts(output: SchedulerOutput) -> dict[int, int]:
+    """从调度器输出中提取本步所有被调度请求的起始计算偏移量（已计算过的 token 数）。
+
+    Args:
+        output: 当前调度步生成的 SchedulerOutput 对象。
+
+    Returns:
+        字典映射 {req_id: start_pos}，表示每个被调度请求在本步前已经完成计算的 token 数量。
+    """
+    # 1. 提取本步所有「新准入请求」的起始计算偏移量
+    # （新请求如果命中了前缀缓存或 offload，num_computed_tokens 会大于 0，否则为 0）
     starts = {
         data.req_id: data.num_computed_tokens for data in output.scheduled_new_reqs
     }
+
+    # 2. 提取本步所有「worker 已缓存请求」（含继续运行及从抢占恢复的请求）的起始计算偏移量
     cached = output.scheduled_cached_reqs
+    # 将 cached 的 req_ids 与对应的 num_computed_tokens 配对合并进字典
+    # strict=True 用于严格校验两个列表长度必须一致，防止数据错位
     starts.update(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
+
     return starts
