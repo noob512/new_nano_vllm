@@ -1,6 +1,7 @@
 from collections import deque
 
 from nanovllm.config import Config
+from nanovllm.engine.kv_offload_connector import OffloadingConnectorScheduler
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
 from nanovllm.engine.scheduler_output import (
@@ -10,6 +11,7 @@ from nanovllm.engine.scheduler_output import (
     get_scheduled_starts,
 )
 from nanovllm.engine.model_runner_output import ModelRunnerOutput
+
 
 class Scheduler:
 
@@ -22,6 +24,8 @@ class Scheduler:
         self.block_manager = BlockManager(
             config.num_kvcache_blocks, self.block_size
         )
+        self.offload = OffloadingConnectorScheduler(config, self.block_manager)
+        self.limit_check = self.offload.enabled or config.kv_gpu_block_cap > 0
         self.waiting: deque[Sequence] = deque()
         self.running: list[Sequence] = []
         self.requests: dict[int, Sequence] = {}
@@ -29,9 +33,14 @@ class Scheduler:
         self.worker_num_tokens: dict[int, int] = {}
 
     def is_finished(self):
-        return not self.waiting and not self.running
+        o = self.offload
+        return not (self.waiting or self.running or o.loading or o.ready or o.pending)
 
     def add(self, seq: Sequence):
+        if self.limit_check:
+            peak = min(self.max_model_len, len(seq) + seq.max_tokens - 1)
+            if not 0 < len(seq) <= self.max_model_len or peak > len(self.block_manager.blocks) * self.block_size:
+                raise ValueError("One request must fit in the GPU KV pool")
         self.requests[seq.seq_id] = seq
         self.waiting.append(seq)
 
@@ -76,29 +85,43 @@ class Scheduler:
             token_budget -= q_len
             running_idx += 1
 
+        o = self.offload
+        skipped = deque()
         if not preempted_req_ids:
             while (
-                self.waiting
+                (o.ready or self.waiting)
                 and token_budget > 0
-                and len(self.running) < self.max_num_seqs
+                and len(self.running) + len(o.loading) < self.max_num_seqs
             ):
-                seq = self.waiting[0]
-                prefix_block_ids = self.block_manager.get_computed_blocks(seq)
-                start = len(prefix_block_ids) * self.block_size
-                q_len = min(len(seq) - start, token_budget)
-
-                new_block_ids = self.block_manager.allocate_slots(
-                    seq, q_len, prefix_block_ids
-                )
-                if new_block_ids is None:
-                    break
+                if o.ready:
+                    seq = o.ready.popleft()
+                    start = seq.num_computed_tokens
+                    # begin_load reserved exactly one blank tail block.
+                    q_len = min(len(seq) - start, token_budget, self.block_size)
+                    new_block_ids = tuple(seq.block_table)
+                else:
+                    seq = self.waiting[0]
+                    local = self.block_manager.get_computed_blocks(seq)
+                    keys = o.lookup(seq, local)
+                    if keys is None:
+                        skipped.append(self.waiting.popleft())
+                        continue
+                    if keys:
+                        if not o.begin_load(seq, local, keys):
+                            break
+                        self.waiting.popleft()
+                        continue
+                    start = len(local) * self.block_size
+                    q_len = min(len(seq) - start, token_budget)
+                    new_block_ids = self.block_manager.allocate_slots(seq, q_len, local)
+                    if new_block_ids is None:
+                        break
+                    self.waiting.popleft()
 
                 req_id = seq.seq_id
                 assert req_id not in num_scheduled_tokens
-                if seq.status == SequenceStatus.PREEMPTED:
+                if req_id in self.worker_num_tokens:
                     resumed_req_ids.add(req_id)
-
-                self.waiting.popleft()
                 seq.status = SequenceStatus.RUNNING
                 self.running.append(seq)
 
@@ -106,6 +129,7 @@ class Scheduler:
                 start_by_req_id[req_id] = start
                 new_blocks_by_req_id[req_id] = new_block_ids
                 token_budget -= q_len
+        self.waiting.extendleft(reversed(skipped))
 
         scheduled_new_reqs: list[NewRequestData] = []
         cached_req_ids: list[int] = []
@@ -163,6 +187,7 @@ class Scheduler:
             finished_req_ids=self.finished_req_ids.copy(),
             preempted_req_ids=preempted_req_ids,
         )
+        output.offload = self.offload.build_connector_meta(output, self.requests)
         self._update_after_schedule(output)
         return output
 
@@ -263,4 +288,5 @@ class Scheduler:
                 del self.worker_num_tokens[req_id]
                 self.finished_req_ids.add(req_id)
 
+        self.offload.update_connector_output(model_output.completed_jobs)
         return finished

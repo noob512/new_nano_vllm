@@ -15,3 +15,4 @@ class ModelRunnerOutput:
     # - 未追平序列末尾的 Chunked Prefill 请求：为空列表 []
     # - 完成输入追平或常规 Decode 的请求：为包含 1 个合法 token ID 的列表 [token_id]（注意 0 也是合法 token ID）
     sampled_token_ids: list[list[int]]
+    completed_jobs: tuple[int, ...] = ()

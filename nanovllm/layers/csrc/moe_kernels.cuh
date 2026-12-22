@@ -75,8 +75,6 @@ __global__ void align_routes(const long long* ids, int routes, int first, int lo
     }
 }
 
-}  // namespace nano_moe
-
 // 每个线程块 (CTA) 内的 4 个 warp 共享同一块 16 行的 A 矩阵分块 (tile)。
 // 每个 warp 负责计算输出矩阵中 16 列的结果（所以整个 CTA 负责 16 行 × 64 列）。
 // 内存布局技巧：行主序 (Row-major) 存储的权重 W[N, K] 在内存中直接等价于列主序 (Col-major) 的 W^T[K, N]，

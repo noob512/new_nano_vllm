@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from itertools import accumulate
 
 from nanovllm.config import Config
+from nanovllm.engine.kv_offload_worker import CPUOffloadingWorker
 from nanovllm.engine.sequence import Sequence
 from nanovllm.models import build_model
 from nanovllm.layers.sampler import Sampler
@@ -54,6 +55,11 @@ class ModelRunner:
         self.requests: dict[int, CachedRequestState] = {}
         self.warmup_model()
         self.allocate_kv_cache()
+        self.kv_worker = None
+        if config.cpu_kv_blocks:
+            self.kv_worker = CPUOffloadingWorker(
+                self.kv_cache, config.cpu_kv_blocks, self.world_size
+            )
         if not self.enforce_eager:
             self.capture_cudagraph()
         torch.set_default_device("cpu")
@@ -69,6 +75,8 @@ class ModelRunner:
                 self.loop()
 
     def exit(self):
+        if self.kv_worker is not None:
+            self.kv_worker.close()
         if self.world_size > 1:
             self.shm.close()
             dist.barrier()
@@ -137,7 +145,12 @@ class ModelRunner:
             capacity = torch.tensor(config.num_kvcache_blocks, device="cuda", dtype=torch.int64)
             dist.all_reduce(capacity, op=dist.ReduceOp.MIN)
             config.num_kvcache_blocks = capacity.item()
+        if config.kv_gpu_block_cap:
+            config.num_kvcache_blocks = min(config.num_kvcache_blocks, config.kv_gpu_block_cap)
         assert config.num_kvcache_blocks > 0
+        config.cpu_kv_blocks = config.kv_offload_bytes // (block_bytes * self.world_size)
+        if config.kv_offload_bytes and not config.cpu_kv_blocks:
+            raise ValueError("Host budget cannot hold one full KV block across TP ranks")
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
         layer_id = 0
         for module in self.model.modules():
@@ -271,6 +284,17 @@ class ModelRunner:
 
     @torch.inference_mode()
     def execute_model(self, output: SchedulerOutput) -> ModelRunnerOutput | None:
+        worker = self.kv_worker
+        if worker is None:
+            return self._execute_batch(output)
+        worker.before(output.offload)
+        result = self._execute_batch(output)
+        done = worker.after(output.offload, idle=output.total_num_scheduled_tokens == 0)
+        if result is not None:
+            result.completed_jobs = done
+        return result
+
+    def _execute_batch(self, output: SchedulerOutput) -> ModelRunnerOutput | None:
         self._update_states(output)
         if output.total_num_scheduled_tokens == 0:
             if self.rank == 0:

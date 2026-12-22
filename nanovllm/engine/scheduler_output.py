@@ -18,6 +18,34 @@ class NewRequestData:
     # 若未命中前缀缓存则为 0；若命中前缀缓存，则为命中的完整块 token 长度[cite: 1]
     num_computed_tokens: int
 
+@dataclass(frozen=True)
+class TransferJob:
+    """
+    表示单个异步数据传输任务（通常用于 KV Cache 在 GPU 显存与 Host 内存之间的卸载/加载）。
+    使用 frozen=True 使其成为不可变对象，保证线程安全且可哈希（Hashable），便于跨线程/队列传递。
+    """
+    # 传输任务的唯一标识符，用于追踪任务状态、完成回调或后续的 flush（刷盘/同步）操作
+    job_id: int
+    # 关联的推理请求（Request）ID，标识该数据块属于哪个请求
+    req_id: int
+    # 物理块映射对的元组；无论传输方向是加载（Host -> GPU）还是卸载（GPU -> Host），
+    # 元素顺序始终保持一致，即：(GPU 物理块索引, Host 内存槽位索引)
+    pairs: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class OffloadMeta:
+    """
+    卸载调度元数据，汇总了当前调度步骤（Step）中需要执行的所有传输与同步操作。
+    使用 frozen=True 使其不可变，且内部所有集合均使用 tuple，确保调度指令在传递过程中不会被意外修改。
+    """
+    # 需要从 Host 内存加载（Load）到 GPU 显存的任务列表（用于恢复被抢占或命中前缀缓存的请求）
+    loads: tuple[TransferJob, ...] = ()
+    # 需要从 GPU 显存卸载（Store/Offload）到 Host 内存的任务列表（用于释放显存或保存缓存）
+    stores: tuple[TransferJob, ...] = ()
+    # 需要强制等待完成/刷新的传输任务 job_id 列表（确保后续计算依赖的数据已就绪，或释放相关资源）
+    jobs_to_flush: tuple[int, ...] = ()
+
 
 @dataclass
 class CachedRequestData:
@@ -70,6 +98,7 @@ class SchedulerOutput:
     # 本轮因显存 KV 页不足而被抢占的请求 ID 集合[cite: 1]。
     # 通知 Worker 清空对应请求的页表与计算起点，但保留其 CPU 侧 token 历史与温度元数据以便后续恢复[cite: 1]
     preempted_req_ids: set[int]
+    offload: OffloadMeta = OffloadMeta()
 
 def get_scheduled_starts(output: SchedulerOutput) -> dict[int, int]:
     starts = {

@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from transformers import AutoConfig
 
 
@@ -23,12 +23,18 @@ class Config:
     num_kvcache_blocks: int = -1  # KV Cache 块数量，-1 表示由引擎根据剩余显存自动计算
     expert_parallel_size: int = 1  # 专家并行大小 (EP)，即切分 MoE 专家的 GPU 数量
     moe_backend: str = "cuda"  # MoE 计算后端："cuda"（融合 kernel）或 "torch"（纯 PyTorch 参考实现）
+    kv_offload_bytes: int = 0            # all TP ranks together, 0 = off
+    offload_prompt_only: bool = True
+    kv_gpu_block_cap: int = 0            # test only, 0 = automatic
+    cpu_kv_blocks: int = field(init=False, default=0)
 
     def __post_init__(self):
         """dataclass 初始化完成后自动执行的基础检查与衍生字段设置。"""
         # 确保指定的模型路径是一个真实存在的本地目录
         assert os.path.isdir(self.model)
         # KV Cache 块大小必须为 256 的整数倍（通常与底层 kernel 分块对齐要求有关）
+        if self.kv_offload_bytes < 0 or self.kv_gpu_block_cap < 0:
+            raise ValueError("KV budgets must be non-negative")
         assert self.kvcache_block_size % 256 == 0
         # 限制 TP 大小在 1~8 之间（通常对应单机最多 8 张 GPU）
         assert 1 <= self.tensor_parallel_size <= 8

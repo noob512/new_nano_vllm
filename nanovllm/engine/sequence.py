@@ -10,6 +10,7 @@ class SequenceStatus(Enum):
     RUNNING = auto()
     FINISHED = auto()
     PREEMPTED = auto()
+    WAITING_FOR_REMOTE_KVS = auto()
 
 
 class Sequence:
