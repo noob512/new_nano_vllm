@@ -247,64 +247,137 @@ class ModelRunner:
                 layer_id += 1
 
     def prepare_block_tables(self, batch: list[ScheduledRequest]):
+        """构建当前 batch 的块表（block_tables）张量，并异步传输至 GPU。
+
+        在 PagedAttention 中，每个请求的 KV Cache 被切分成多个逻辑块（logical block），
+        并分散存储在显存池的不同物理块（physical block）中。block_tables 充当“页表”，
+        记录了 batch 内每个请求的逻辑块索引到物理块 ID 的映射关系，供 Attention 算子读取历史 KV。
+
+        Args:
+            batch (list[ScheduledRequest]): 当前调度步需要执行的请求列表。
+
+        Returns:
+            torch.Tensor: 二维块表张量，形状为 [batch_size, max_num_blocks]，
+                位于 GPU，dtype=int32。空缺位置使用 -1 填充。
+        """
+        # 找出当前 batch 中所有请求所占用的最大物理块数量，用于将不同长度的 block_ids 对齐成矩形矩阵
         max_len = max(len(request.block_ids) for request in batch)
+
+        # 遍历每个请求，在其 block_ids 末尾补 -1（padding），使所有行的长度均等于 max_len
+        # 注意：-1 作为无效块占位符，Attention 算子会根据 context_lens 判断实际有效块数，不会访问 -1 索引
         block_tables = [
             request.block_ids + [-1] * (max_len - len(request.block_ids))
             for request in batch
         ]
-        return torch.tensor(block_tables, dtype=torch.int32, device="cpu", pin_memory=True).cuda(non_blocking=True)
 
+        # 先在 CPU 锁页内存（pin_memory=True）创建 int32 张量，再通过 non_blocking=True 异步拷贝到 GPU
+        # 这样可以实现 CPU 准备数据与 GPU 计算的重叠，降低主机到设备（H2D）的传输延迟
+        return torch.tensor(block_tables, dtype=torch.int32, device="cpu", pin_memory=True).cuda(non_blocking=True)
+    
     def prepare_inputs(self, batch: list[ScheduledRequest], use_varlen: bool):
-        input_ids = []
-        positions = []
-        slot_mapping = []
-        context_lens = []
-        block_size = self.block_size
+        """为模型前向推理准备输入张量及注意力机制（Attention）所需的上下文信息。
+
+        该方法主要服务于基于 PagedAttention 的 LLM 推理引擎，完成以下工作：
+        1. 将 batch 中所有请求的 token 展平（flatten）并拼接成一维数组。
+        2. 计算每个新 token 对应的位置编码索引（positions）。
+        3. 计算每个新 token 在物理 KV Cache 中的写入位置（slot_mapping）。
+        4. 按需构建块表（block_tables），并将数据异步传输至 GPU。
+        5. 根据是否使用变长注意力（FlashAttention varlen）设置全局上下文（context）。
+
+        Args:
+            batch (list[ScheduledRequest]): 当前调度步（step）需要执行的请求列表。
+            use_varlen (bool): 是否使用变长注意力模式。
+                - True: 通常用于 Prefill（预填充）或 Chunked Prefill（分块预填充）阶段，
+                允许 batch 内各请求的 query 长度不同。
+                - False: 通常用于 Decode（解码）阶段，batch 内每个请求通常只生成 1 个新 token。
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: 
+                - input_ids: 拼接后的一维 token ID 张量，位于 GPU，dtype=int64。
+                - positions: 拼接后的一维位置索引张量，位于 GPU，dtype=int64。
+        """
+        input_ids = []     # 展平后的输入 token ID 列表
+        positions = []     # 展平后的 token 位置索引列表（用于 RoPE 等位置编码）
+        slot_mapping = []  # 每个输入 token 映射到物理 KV Cache 槽位（slot）的索引列表
+        context_lens = []  # 每个请求截至当前步的总上下文长度（历史缓存长度 + 本次新 token 长度）
+        block_size = self.block_size  # 每个 KV Cache 物理块（block）能容纳的 token 数量
+
         for request in batch:
+            # 当前请求本次待处理 token 在完整序列中的起始位置（即已缓存的 token 数量）
             start = request.start
+            # 当前请求处理完本次 token 后的结束位置（即总上下文长度）
             end = start + len(request.token_ids)
+
+            # 将本次需要计算的 token ID 和它们在序列中的绝对位置追加到全局列表中
             input_ids.extend(request.token_ids)
             positions.extend(range(start, end))
             context_lens.append(end)
+
+            # 若未分配物理块（例如模型 warmup 预热阶段），跳过 slot_mapping 的计算
             if not request.block_ids:    # warmup
                 continue
+
+            # 计算本次 [start, end) 范围内的 token 跨越了哪些逻辑块（block_idx）
+            # 使用 (end - 1) // block_size 确保当 end 恰好是 block_size 整数倍时不会多算一个空块
             for block_idx in range(start // block_size, (end - 1) // block_size + 1):
+                # 该逻辑块在完整序列中的起始 token 位置
                 block_start = block_idx * block_size
+                # 通过 block_ids 找到对应的物理块 ID，并计算该物理块在显存池中的起始槽位索引
                 slot_start = request.block_ids[block_idx] * block_size
+                # 计算当前块内第一个需要写入的槽位偏移（处理起始块可能只写入后半部分的情况）
                 first_slot = slot_start + max(start - block_start, 0)
+                # 计算当前块内最后一个需要写入的槽位偏移（开区间，处理末尾块可能只写入前半部分的情况）
                 last_slot = slot_start + min(end - block_start, block_size)
+                # 将该物理块内实际需要写入的连续槽位索引加入 slot_mapping
                 slot_mapping.extend(range(first_slot, last_slot))
 
+        # 决定是否需要构建 block_tables（用于 Attention 读取历史 KV Cache）
         block_tables = None
+        # 条件 1: not use_varlen -> Decode 阶段，必须通过 block_tables 读取历史 KV Cache
+        # 条件 2: sum(context_lens) > len(input_ids) -> 虽然是 varlen 模式，但存在已缓存的历史前缀
+        #         （例如 Prefix Caching 或 Chunked Prefill），需要 block_tables 读取历史 KV Cache
         if not use_varlen or sum(context_lens) > len(input_ids):
             block_tables = self.prepare_block_tables(batch)
 
+        # 先在 CPU 锁页内存（pin_memory=True）创建张量，再通过 non_blocking=True 异步拷贝到 GPU，
+        # 从而实现 CPU 准备数据与 GPU 计算的重叠，降低数据传输开销
         input_ids = torch.tensor(input_ids, dtype=torch.int64, device="cpu", pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, device="cpu", pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, device="cpu", pin_memory=True).cuda(non_blocking=True)
 
         if use_varlen:
+            # 变长注意力模式（适配 FlashAttention varlen 接口）
+            # 每个请求本次的 Query 长度（即待计算的 token 数）
             query_lens = [len(request.token_ids) for request in batch]
+            # 计算 Query 的累积序列长度（cumulative sequence lengths），首元素补 0
+            # 例如 query_lens=[3, 5] -> cu_seqlens_q=[0, 3, 8]
             cu_seqlens_q = torch.tensor(
                 list(accumulate(query_lens, initial=0)), dtype=torch.int32, device="cpu", pin_memory=True
             ).cuda(non_blocking=True)
+            # 计算 Key/Value 的累积序列长度（即各请求总上下文长度的累加），首元素补 0
             cu_seqlens_k = torch.tensor(
                 list(accumulate(context_lens, initial=0)), dtype=torch.int32, device="cpu", pin_memory=True
             ).cuda(non_blocking=True)
+
+            # 将变长注意力所需的元数据写入全局上下文，供后续 Attention 层前向传播时读取
             set_context(
                 True,
                 cu_seqlens_q=cu_seqlens_q,
                 cu_seqlens_k=cu_seqlens_k,
-                max_seqlen_q=max(query_lens, default=0),
-                max_seqlen_k=max(context_lens, default=0),
+                max_seqlen_q=max(query_lens, default=0),    # 当前 batch 内最大的 query 长度
+                max_seqlen_k=max(context_lens, default=0),  # 当前 batch 内最大的 context 长度
                 slot_mapping=slot_mapping,
                 block_tables=block_tables,
             )
         else:
+            # 定长/Decode 模式（直接使用 PagedAttention，无需累积长度）
             context_lens = torch.tensor(
                 context_lens, dtype=torch.int32, device="cpu", pin_memory=True
             ).cuda(non_blocking=True)
+
+            # 将 Decode 阶段所需的上下文信息写入全局上下文
             set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
+
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):
