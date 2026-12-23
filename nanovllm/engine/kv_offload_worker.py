@@ -54,26 +54,55 @@ class CPUOffloadingWorker:
 
     def submit(self, job, store):
         """
-        向对应的 CUDA 流异步提交单个 TransferJob（Store 或 Load）。
+        向对应的 CUDA 异步拷贝流（D2H 或 H2D）提交单个 TransferJob（Store 或 Load）。
+
+        参数:
+            job: TransferJob 对象，包含 job_id 和 pairs（一系列 (gpu_block_id, cpu_slot_id) 映射对）
+            store: 布尔值，标识传输方向
+                   - True:  Store 任务，GPU -> CPU（D2H，Device-to-Host）
+                   - False: Load 任务，CPU -> GPU（H2D，Host-to-Device）
         """
+        # ==================== 1. 前置校验与选择拷贝流 ====================
+        # 断言传输映射对非空，且该 job_id 尚未被提交过（防止重复提交覆盖事件记录）
         assert job.pairs and job.job_id not in self.events
+        # 根据传输方向选择独立的 CUDA 流：D2H 流用于卸载到 CPU，H2D 流用于从 CPU 加载
         stream = self.d2h if store else self.h2d
-        # 确保拷贝流等待当前计算流中之前的 KV 写入/读取操作完成，避免数据竞争
+
+        # ==================== 2. 建立跨流同步依赖 ====================
+        # 让拷贝流等待当前计算流中此前所有已发射的 CUDA 操作完成
+        # 作用：
+        # - 对于 Store（GPU -> CPU）：确保前向计算已经把完整的 KV 写入 GPU 块后，再开始读出
+        # - 对于 Load（CPU -> GPU）：确保之前使用该目标 GPU 块的计算已经结束，再开始覆盖写入
         stream.wait_stream(torch.cuda.current_stream(self.device))
+
+        # ==================== 3. 在目标拷贝流中发射异步搬运 ====================
         with torch.cuda.stream(stream):
-            # 合并连续的块区间以减少 kernel/DMA 启动开销
+            # 调用 runs() 将地址连续的 (gpu_block_id, cpu_slot_id) 合并成大区间 (g, c, n)
+            # （g: GPU 起始块索引，c: CPU 起始槽位索引，n: 连续块数量）
+            # 目的：把多次零碎的小拷贝合并成一次批量 DMA 传输，显著降低 kernel/DMA 启动开销
             for g, c, n in runs(job.pairs):
+                # 边界检查：确保 GPU 块区间和 CPU 槽位区间都在预分配的缓存池范围内
                 assert 0 <= g and g + n <= self.gpu.size(1)
                 assert 0 <= c and c + n <= self.cpu.size(1)
-                # 逐层（包含 K 和 V 的所有 2*L 个平面）发起非阻塞拷贝
+
+                # self.gpu / self.cpu 的第 0 维是 KV 平面（通常共有 2 * num_layers 个平面，即每层的 K 和 V）
+                # 逐平面切片，发起连续 n 个块的异步拷贝
                 for plane in range(self.gpu.size(0)):
                     gpu = self.gpu[plane, g:g+n]
                     cpu = self.cpu[plane, c:c+n]
+                    # 根据 store 标志决定源（src）和目的（dst）
                     dst, src = (cpu, gpu) if store else (gpu, cpu)
+                    # non_blocking=True：发起异步 DMA 拷贝（前提是 CPU 侧张量位于 pinned memory/锁页内存中），
+                    # CPU 线程不会阻塞等待传输完成，可以立即继续发射后续指令或执行 GPU 计算
                     dst.copy_(src, non_blocking=True)
-            # 在拷贝流中记录事件，用于后续查询该 job 是否传输完成
+
+            # ==================== 4. 记录完成事件 ====================
+            # 在该拷贝流末尾插入一个 CUDA Event
+            # 当事件变为 completed 状态时，意味着当前 job 的所有平面、所有块区间都已拷贝完成
             event = torch.cuda.Event()
             event.record(stream)
+
+        # 将事件登记到 self.events 字典中，供后续 before() 里的 flush 等待或 after() 里的完成轮询使用
         self.events[job.job_id] = event
 
     def before(self, meta):
@@ -108,33 +137,72 @@ class CPUOffloadingWorker:
 
     def after(self, meta, idle):
         """
-        在当前推理步（forward）结束后调用：
-        1. 暂存本步的 Store 任务到 self.deferred，留待下一步 before() 提交。
-        2. 检查已提交的异步传输任务是否完成；在多卡模式下通过 all_reduce(MIN) 对齐所有卡的完成状态，
-           确保各 rank 上汇报给 Scheduler 的 completed_jobs 完全一致。
+        在当前推理步（forward）结束后调用，负责异步 KV 传输任务的延迟登记与完成状态回收：
+        1. 将本步新规划的 Store 任务暂存到 self.deferred，留待下一步 before() 再提交执行。
+        2. 查询之前已提交的所有异步传输任务（Load/Store）是否完成。
+        3. 在多卡张量并行（world_size > 1）模式下，通过 all_reduce(MIN) 对齐所有卡的完成状态，
+           确保各 rank 上汇报给 Scheduler 的 completed_jobs 列表严格一致。
+
+        参数:
+            meta: 当前步的 OffloadMeta 指令包（包含 loads、stores、jobs_to_flush）
+            idle: 布尔值，表示当前步是否没有执行任何前向计算（total_num_scheduled_tokens == 0）
+
+        返回:
+            tuple[int, ...]: 全局已确认完成的传输任务 job_id 元组
         """
+        # ==================== 1. 暂存本步新生成的 Store 任务 ====================
+        # 本步的 Store（GPU -> Host）不在当前步立即发射，而是存入 self.deferred，
+        # 延迟到下一步 before() 中提交（确保当前步前向计算产生的 KV 已稳定写入 GPU 显存）
         self.deferred = meta.stores
+
+        # ==================== 2. 提取所有在途（已提交、未回收）的任务 ID ====================
+        # 对 self.events 的键进行排序！
+        # 这一步非常关键：在多卡模式下，必须保证所有 rank 构造的 flags 张量中，
+        # 每个索引位置对应的都是同一个 job_id，否则 all_reduce 会发生错位对齐
         ids = sorted(self.events)
+
+        # 如果当前没有任何在途的异步传输任务
         if not ids:
             if idle and self.world_size > 1:
-                # 在没有 forward 通信（如纯等待/空闲步）时，用 barrier 同步多卡节奏，避免共享内存 RPC 失步
+                # 在纯空闲/等待步（没有执行 forward，也就没有 NCCL 集合通信来自然对齐多卡节奏）时，
+                # 显式调用 barrier() 同步所有卡，防止主进程（rank 0）通过共享内存（SharedMemory）
+                # 发起的 RPC 指令跑得太快而与子进程失步
                 dist.barrier()  # no forward collective to pace the shared-memory RPC
             return ()
+
+        # ==================== 3. 空闲步主动同步推进进度 ====================
         if idle:
-            # 若当前步没有前向计算（纯传输步），则主动同步等待事件完成以推进系统进度
+            # 当本步没有前向计算（例如所有请求都在等待 Host KV 加载完成，属于纯传输步）时，
+            # 主动调用 synchronize() 阻塞等待当前卡上的所有在途事件完成。
+            # 这样可以避免调度器在死循环里空转轮询，确保系统必须向前推进
             # A transfer-only step must make progress, even with no forward.
             for jid in ids:
                 self.events[jid].synchronize()
-        # 非阻塞查询每个任务事件是否已在当前 GPU 上完成（1 表示完成，0 表示未完成）
+
+        # ==================== 4. 查询本地任务完成状态 ====================
+        # 调用 event.query() 进行非阻塞状态查询，转为整数列表：1 表示该任务在当前 GPU 已完成，0 表示未完成
         ready = [int(self.events[jid].query()) for jid in ids]
+
+        # ==================== 5. 多卡分布式完成状态对齐 ====================
         if self.world_size > 1:
-            # 分布式对齐：只有当所有 rank 上的同一 job 都完成时，才认为该 job 全局完成
+            # 将本地完成状态封装为 int32 GPU 张量（NCCL all_reduce 要求输入在 CUDA 设备上）
             flags = torch.tensor(ready, device=self.device, dtype=torch.int32)
+            # 对所有 rank 的 flags 执行逐元素取最小值（MIN）的全局归约：
+            # 相当于逻辑“与（AND）”——只有当所有卡上的同一个 job 都返回 1 时，结果才为 1；
+            # 只要有任意一张卡还没拷完（0），该 job 在全局就被判定为未完成（0）
             dist.all_reduce(flags, op=dist.ReduceOp.MIN)
+            # 将对齐后的结果拉回 CPU Python 列表
             ready = flags.tolist()
+
+        # ==================== 6. 清理已完成的事件并返回 ====================
+        # 筛选出全局已确认完成（ok == 1）的 job_id 组成元组
+        # strict=True 确保 ids 和 ready 长度严格一致
         done = tuple(j for j, ok in zip(ids, ready, strict=True) if ok)
+
+        # 从 self.events 字典中移除已完成的任务记录，释放事件对象并避免后续重复汇报
         for jid in done:
             del self.events[jid]
+
         return done
 
     def close(self):

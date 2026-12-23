@@ -113,19 +113,41 @@ class CPUOffloadingManager:
 
     def prepare_load(self, keys):
         """
-        准备阶段：为指定 keys 发起 Load（Host -> GPU）传输。
-        将目标页从 idle 队列移除（使其不可被驱逐），并将 readers 计数加 1 进行固定（pin）。
-        返回：
-            slots: 对应的 Host 槽位索引列表。
+        准备阶段：为指定 keys 发起 Load（Host -> GPU）异步传输做资源锁定。
+
+        主要做两件事：
+        1. 将目标页从空闲（idle）LRU 队列中移除，使其在传输期间不可被驱逐或覆写；
+        2. 将页面的读者计数（readers）加 1 进行固定（pin）。
+
+        参数:
+            keys: 需要在 Host 内存中锁定的块 key 列表/元组
+
+        返回:
+            slots: 与 keys 一一对应的 Host 内存槽位索引（slot）列表
         """
+        # 用于收集每个 key 对应的 Host 物理槽位索引
         slots = []
+
         for key in keys:
+            # 从页面元数据字典中获取对应的 Host 缓存页对象
             page = self.pages[key]
-            # 断言检查：Load 前该页必须已就绪且当前没有其他读者
+
+            # 断言检查：
+            # 1. page.ready：该页数据必须已经完整写入 Host 内存并处于就绪状态
+            # 2. not page.readers：当前没有其他并发的 Load 任务正在读取该页
+            #    （确保同一时刻该页处于独占读取状态，防止并发状态冲突）
             assert page.ready and not page.readers
+
+            # 将该页从 idle（可驱逐的空闲/LRU 队列）中弹出
+            # 一旦移出 idle，LRU 驱逐策略就不会在异步 H2D 拷贝期间误删或覆盖它
             self.idle.pop(key)
+
+            # 增加读者引用计数（pin 住该页），后续传输完成后需对应减 1 并重新放回 idle
             page.readers += 1
+
+            # 记录该页在 Host 内存池中的槽位编号，供底层 CUDA 拷贝使用
             slots.append(page.slot)
+
         return slots
 
     def complete_load(self, keys):

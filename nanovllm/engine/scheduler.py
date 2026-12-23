@@ -90,6 +90,7 @@ class Scheduler:
                 continue
 
             # 尝试为本步新增的 q_len 个 token 分配 GPU KV Cache 物理块槽位
+            # 返回的结果是新分配的block_ids
             new_block_ids = self.block_manager.allocate_slots(seq, q_len)
             # 若显存块不足，则从 running 队尾开始抢占（LIFO）其他请求以释放显存
             while new_block_ids is None:
@@ -259,13 +260,41 @@ class Scheduler:
         return output
 
     def _update_after_schedule(self, output: SchedulerOutput) -> None:
-        starts = get_scheduled_starts(output)
-        for req_id, q_len in output.num_scheduled_tokens.items():
-            seq = self.requests[req_id]
-            seq.num_computed_tokens = starts[req_id] + q_len
-            self.worker_num_tokens[req_id] = len(seq)
-        self.finished_req_ids = set()
+        """
+        在当前调度步完成调度决策（生成 SchedulerOutput）之后，更新调度器内部状态。
+        主要负责乐观地推进各被调度请求的已计算 token 进度、同步 Worker 端记录的序列长度，
+        并清空上一轮遗留的已完成请求集合。
 
+        参数:
+            output: 当前调度步刚刚生成的 SchedulerOutput 调度计划对象。
+        """
+        # ==================== 1. 统一获取本步所有被调度请求的起始偏移量 ====================
+        # 将 scheduled_new_reqs 和 scheduled_cached_reqs 合并为 {req_id: start_pos} 字典，
+        # 避免下方循环中区分新请求和已缓存请求
+        starts = get_scheduled_starts(output)
+
+        # ==================== 2. 逐请求更新调度进度与 Worker 状态镜像 ====================
+        for req_id, q_len in output.num_scheduled_tokens.items():
+            # 从调度器的全局请求表中取出对应的 Sequence 对象
+            seq = self.requests[req_id]
+
+            # 推进该请求的已计算 token 数量：起始偏移量 + 本步计划计算的 token 数
+            # （采用乐观更新，假设本步交给 Worker 后这些 token 都会顺利完成计算）
+            seq.num_computed_tokens = starts[req_id] + q_len
+
+            # 记录 Worker（ModelRunner）端目前已知的该请求总长度
+            # 作用：
+            # 1. 标记该 req_id 已经在 Worker 端注册过（后续若被抢占再恢复，调度器会通过
+            #    `req_id in self.worker_num_tokens` 识别出它是 resumed 请求而非全新请求）；
+            # 2. 供后续计算需要向 Worker 增量同步哪些新 token 使用。
+            self.worker_num_tokens[req_id] = len(seq)
+
+        # ==================== 3. 清空上一轮的已完成请求 ID 集合 ====================
+        # 在上一轮 update_from_output() 中收集的已完成请求 ID（finished_req_ids），
+        # 通常已经在刚才生成的 output 中下发给 Worker 去清理状态了；
+        # 因此这里重置为空集合，为本步执行完后的完成记录腾出空间。
+        self.finished_req_ids = set()
+        
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True

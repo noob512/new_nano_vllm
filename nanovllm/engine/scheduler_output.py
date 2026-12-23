@@ -101,24 +101,39 @@ class SchedulerOutput:
     offload: OffloadMeta = OffloadMeta()
 
 def get_scheduled_starts(output: SchedulerOutput) -> dict[int, int]:
-    """从调度器输出中提取本步所有被调度请求的起始计算偏移量（已计算过的 token 数）。
+    """从调度器输出中提取本步所有被调度请求的起始计算偏移量（即已计算过的 token 数）。
+
+    背景说明：
+        在调度器输出中，被调度的请求被拆分为两类存放：
+        1. output.scheduled_new_reqs：Worker 端尚未见过的新请求（传全量元数据）
+        2. output.scheduled_cached_reqs：Worker 端已有记录的请求（含正常运行和抢占恢复，传增量元数据）
+        本函数将两者的起始位置统一汇总到一个字典里，便于上层按 req_id 统一查表。
 
     Args:
         output: 当前调度步生成的 SchedulerOutput 对象。
 
     Returns:
-        字典映射 {req_id: start_pos}，表示每个被调度请求在本步前已经完成计算的 token 数量。
+        dict[int, int]: 映射关系为 {req_id: start_pos}，表示每个被调度请求在
+        本步前向传播开始之前，已经完成计算（或从缓存命中加载）的 token 数量。
     """
-    # 1. 提取本步所有「新准入请求」的起始计算偏移量
-    # （新请求如果命中了前缀缓存或 offload，num_computed_tokens 会大于 0，否则为 0）
+    # ==================== 1. 提取「新准入请求」的起始偏移量 ====================
+    # 使用字典推导式遍历 scheduled_new_reqs 列表中的每个 NewRequestData 对象
+    # - 若未命中任何前缀缓存，num_computed_tokens 通常为 0（从 Prompt 第 0 个 token 开始算）
+    # - 若命中了 GPU 本地 Prefix Caching 或 Host KV Offload，num_computed_tokens 会大于 0
+    #   （跳过已命中的前缀块，直接从缓存末尾开始计算）
     starts = {
         data.req_id: data.num_computed_tokens for data in output.scheduled_new_reqs
     }
 
-    # 2. 提取本步所有「worker 已缓存请求」（含继续运行及从抢占恢复的请求）的起始计算偏移量
+    # ==================== 2. 提取「Worker 已缓存请求」的起始偏移量 ====================
+    # 取出已缓存请求对象 CachedRequestData（其中包含正常 Decode/Chunked Prefill 的 running 请求，
+    # 以及之前被抢占、本步刚恢复执行的 resumed 请求）
     cached = output.scheduled_cached_reqs
-    # 将 cached 的 req_ids 与对应的 num_computed_tokens 配对合并进字典
-    # strict=True 用于严格校验两个列表长度必须一致，防止数据错位
+
+    # 使用 zip 将两个等长列表按索引一一配对：(req_id, num_computed_tokens)，再批量更新到 starts 字典中
+    # - strict=True（Python 3.10+）：强制校验两个列表长度完全一致，若不一致立即抛出 ValueError，
+    #   防止因 bug 导致 req_id 和 start_pos 发生错位映射
     starts.update(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
 
+    # 返回涵盖本步全部被调度请求的起始偏移量字典
     return starts

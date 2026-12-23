@@ -18,60 +18,106 @@ from nanovllm.engine.model_runner_output import ModelRunnerOutput
 
 @dataclass
 class CachedRequestState:
-    token_ids: list[int]
-    num_prompt_tokens: int
-    temperature: float
-    block_ids: list[int]
-    num_computed_tokens: int
+    """
+    缓存在 ModelRunner（执行端）的请求状态对象。
+    用于维护一个活跃请求在多步自回归生成过程中的完整上下文，
+    避免每次调度时都通过进程间通信（IPC/共享内存）重复传输整个 token 序列和配置。
+    """
+    token_ids: list[int]      # 该请求迄今为止的完整 token ID 列表（包含原始 Prompt 和已生成的所有 Completion token）
+    num_prompt_tokens: int    # 原始输入 Prompt 的 token 数量（用于区分哪些是输入提示词，哪些是新生成的输出，也常用于计算指标或判断前缀）
+    temperature: float        # 采样温度参数（用于控制输出随机性；0.0 通常表示 Greedy 贪心解码，大于 0 表示按概率分布采样）
+    block_ids: list[int]      # PagedAttention 中分配给该请求的物理 KV Cache 块索引列表（逻辑块到物理块的映射表/Block Table）
+    num_computed_tokens: int  # 已经完成前向计算并存入 KV Cache 的 token 数量（用于支持 Chunked Prefill 分块预填充和 Prefix Caching 前缀缓存复用）
+
 
 @dataclass
 class ScheduledRequest:
-    token_ids: list[int]
-    start: int
-    block_ids: list[int]
+    """
+    单步调度指令对象（由 Scheduler 发送给 ModelRunner）。
+    描述当前推理步（Step）中，某个请求需要计算的具体增量数据。
+    """
+    token_ids: list[int]      # 本次前向传播实际需要送入模型计算的 token ID 切片
+                              # - Prefill（预填充）阶段：通常是未计算的 Prompt 片段
+                              # - Decode（解码）阶段：通常只包含上一步刚生成的 1 个新 token
+    start: int                # 本次输入的 token_ids 在完整请求序列中的起始位置索引（Positional Embedding / RoPE 的起始偏移量）
+                              # 例如：对于 Chunked Prefill 或 Decode，它等于此前已计算的 token 数
+    block_ids: list[int]      # 本次计算涉及的物理 KV Cache 块 ID 列表（增量更新或完整 Block Table，供 Attention 算子读写对应的 KV 缓存）
+
 
 class ModelRunner:
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
+        # ==================== 1. 保存基础配置与状态 ====================
         self.config = config
-        hf_config = config.hf_config
-        self.block_size = config.kvcache_block_size
-        self.enforce_eager = config.enforce_eager
-        self.world_size = config.tensor_parallel_size
-        self.rank = rank
-        self.event = event
+        hf_config = config.hf_config                # HuggingFace 原生的模型配置（如层数、维度、dtype 等）
+        self.block_size = config.kvcache_block_size # PagedAttention 的 KV Cache 块大小
+        self.enforce_eager = config.enforce_eager   # 是否强制使用 Eager 模式（禁用 CUDA Graph）
+        self.world_size = config.tensor_parallel_size # 张量并行总进程数（即使用的 GPU 总数）
+        self.rank = rank                            # 当前进程的编号（0 表示主进程，1~N-1 表示子进程）
+        self.event = event                          # 进程同步事件（rank 0 持有 list[Event]，其余持有单个 Event）
 
+        # ==================== 2. 初始化分布式通信与 CUDA 设备 ====================
+        # 使用 NCCL 后端初始化 PyTorch 分布式进程组，通过本地 2333 端口建立连接
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
+        # 将当前进程绑定到对应的 GPU 设备上（rank 0 -> cuda:0, rank 1 -> cuda:1 ...）
         torch.cuda.set_device(rank)
+
+        # ==================== 3. 临时切换默认张量类型与设备 ====================
+        # 备份当前默认的 dtype（通常是 float32），方便后续恢复
         default_dtype = torch.get_default_dtype()
+        # 从 HuggingFace 配置中获取模型权重的数据类型（兼容新版 dtype 和旧版 torch_dtype 字段）
         model_dtype = getattr(hf_config, "dtype", None) or getattr(hf_config, "torch_dtype", None)
         if model_dtype is None:
             raise ValueError("Set dtype or torch_dtype in the model config")
+        # 全局设置默认精度和默认设备为 CUDA，这样后续 build_model 创建的所有参数都会直接分配在目标显存且使用目标精度
         torch.set_default_dtype(model_dtype)
         torch.set_default_device("cuda")
-        self.model = build_model(config)
-        load_model(self.model, config.model)
-        self.sampler = Sampler()
+
+        # ==================== 4. 构建模型、加载权重与初始化采样器 ====================
+        self.model = build_model(config)            # 根据配置构建模型网络结构（支持张量并行切分）
+        load_model(self.model, config.model)        # 从磁盘加载模型权重文件到对应的 GPU 上
+        self.sampler = Sampler()                    # 初始化采样器（用于 Greedy、Top-P、Top-K 等解码策略）
+        # 用于缓存活跃请求的中间状态（以 req_id 为 key）
         self.requests: dict[int, CachedRequestState] = {}
+
+        # ==================== 5. 预热、显存分配与优化 ====================
+        # 模型预热（Warmup）：执行一次模拟前向传播，触发 CUDA 内核初始化、显存池预热，
+        # 同时测量模型激活值峰值显存占用，为下一步计算可用 KV Cache 显存做准备
         self.warmup_model()
+        # 根据剩余可用 GPU 显存，预分配 PagedAttention 所需的连续 KV Cache 显存池
         self.allocate_kv_cache()
+
+        # 初始化 CPU 卸载工作器（如果配置了 CPU KV Cache 块，用于在显存不足时将冷数据换出到内存）
         self.kv_worker = None
         if config.cpu_kv_blocks:
             self.kv_worker = CPUOffloadingWorker(
                 self.kv_cache, config.cpu_kv_blocks, self.world_size
             )
+
+        # 如果未强制启用 Eager 模式，则针对常见的 batch size 捕获 CUDA Graph
+        # 这能显著降低解码阶段（Decode）频繁发射小算子的 CPU 调度开销
         if not self.enforce_eager:
             self.capture_cudagraph()
+
+        # ==================== 6. 恢复默认张量环境 ====================
+        # 模型构建和显存预分配已完成，将默认设备和精度恢复回 CPU 和原 dtype，防止影响后续普通张量创建
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
+        # ==================== 7. 多进程共享内存初始化与子进程事件循环 ====================
+        # 仅在多卡张量并行（world_size > 1）时启用共享内存（SharedMemory）用于进程间高速传递指令/数据
         if self.world_size > 1:
             if rank == 0:
+                # 主进程负责创建名为 "nanovllm"、大小为 1MB (2**20 字节) 的共享内存块
                 self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)
+                # 阻塞等待所有子进程到达此处（确保共享内存已创建完毕，子进程再去 attach）
                 dist.barrier()
             else:
+                # 子进程先在 barrier 处等待，确保 rank 0 已经成功创建了共享内存
                 dist.barrier()
+                # 连接到主进程创建的共享内存块
                 self.shm = SharedMemory(name="nanovllm")
+                # 子进程进入死循环（事件循环），持续等待 rank 0 通过 Event/SharedMemory 下发推理指令
                 self.loop()
 
     def exit(self):
@@ -286,53 +332,111 @@ class ModelRunner:
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def _update_states(self, output: SchedulerOutput) -> None:
+        """
+        根据调度器下发的 SchedulerOutput，同步更新 Worker（ModelRunner）本地缓存的请求状态字典 self.requests。
+        依次处理四类状态变更：已完成、被抢占、全新准入、已缓存（含正常运行与抢占恢复）。
+        """
+        # ==================== 1. 清理已完成（Finished）的请求 ====================
+        # 将上一轮已结束的请求彻底从 Worker 本地状态表中移除，释放内存
+        # 使用 pop(req_id, None) 是为了容错（防止重复清理或从未登记过的 req_id 报错）
         for req_id in output.finished_req_ids:
             self.requests.pop(req_id, None)
+
+        # ==================== 2. 重置被抢占（Preempted）的请求状态 ====================
+        # 注意：这里不会删除 self.requests[req_id]！
+        # 因为被抢占的请求后续还会恢复执行，保留其基础元数据（temperature、num_prompt_tokens 等）
+        # 可以避免恢复时重新走全量初始化；只需清空其已失效的 GPU 物理块映射表，并将已计算 token 数归零
         for req_id in output.preempted_req_ids:
             state = self.requests[req_id]
             state.block_ids.clear()
             state.num_computed_tokens = 0
 
+        # ==================== 3. 登记本步全新准入的请求 ====================
+        # 对于 Worker 之前从未见过的新请求，根据全量数据 NewRequestData 构建 CachedRequestState
         for data in output.scheduled_new_reqs:
+            # 断言校验：确保全新请求不会意外覆盖已有的请求记录
             assert data.req_id not in self.requests
             self.requests[data.req_id] = CachedRequestState(
-                token_ids=list(data.prompt_token_ids),
-                num_prompt_tokens=len(data.prompt_token_ids),
-                temperature=data.temperature,
-                block_ids=list(data.block_ids),
-                num_computed_tokens=data.num_computed_tokens,
+                token_ids=list(data.prompt_token_ids),       # 拷贝初始 Prompt token ID 列表
+                num_prompt_tokens=len(data.prompt_token_ids), # 记录原始 Prompt 长度
+                temperature=data.temperature,                # 采样温度
+                block_ids=list(data.block_ids),              # 初始分配的 GPU 物理块 ID 列表（含前缀缓存命中块）
+                num_computed_tokens=data.num_computed_tokens, # 初始已计算 token 数（命中前缀缓存或 offload 时大于 0）
             )
 
+        # ==================== 4. 更新 Worker 已缓存的请求（正常运行 + 抢占恢复） ====================
         cached = output.scheduled_cached_reqs
+        # 使用 strict=True 严格校验五个并行列表长度完全一致，防止按索引配对时发生数据错位
         for req_id, tokens, blocks, start, num_outputs in zip(
-            cached.req_ids,
-            cached.new_token_ids,
-            cached.new_block_ids,
-            cached.num_computed_tokens,
-            cached.num_output_tokens,
+            cached.req_ids,              # 已缓存请求 ID 列表
+            cached.new_token_ids,        # 上一步新生成的 token（增量）
+            cached.new_block_ids,        # 本步新分配的 GPU 物理块 ID（可能为 None）
+            cached.num_computed_tokens,  # 本步计算开始前已完成的 token 数（start）
+            cached.num_output_tokens,    # 该请求当前已生成的总输出 token 数（用于一致性校验）
             strict=True,
         ):
             state = self.requests[req_id]
+
             if req_id in cached.resumed_req_ids:
+                # 分支 A：刚刚从抢占状态恢复执行的请求
+                # 之前被抢占时 block_ids 已被清空，所以这里必须用全量列表进行覆盖重置
                 assert blocks is not None
                 state.token_ids = list(cached.all_token_ids[req_id])
                 state.block_ids = list(blocks)
             else:
+                # 分支 B：一直在 running 队列中正常运行的请求
+                # 只需在原有记录末尾做增量追加（extend），节省进程间通信开销
                 state.token_ids.extend(tokens)
                 state.block_ids.extend(blocks or ())
-            state.num_computed_tokens = start
-            assert len(state.token_ids) == state.num_prompt_tokens + num_outputs
 
+            # 更新当前请求已完成的 token 计算进度
+            state.num_computed_tokens = start
+
+            # 一致性断言：校验 Worker 端本地维护的 token 总长度是否与 Scheduler 端严格对齐
+            # （总长度 = 原始 Prompt 长度 + 已生成的输出 token 数）
+            assert len(state.token_ids) == state.num_prompt_tokens + num_outputs
+            
     @torch.inference_mode()
     def execute_model(self, output: SchedulerOutput) -> ModelRunnerOutput | None:
+        """
+        模型执行入口（运行在 ModelRunner 中），负责在单步前向计算前后协同 KV 卸载工作器（CPUOffloadingWorker）。
+
+        参数:
+            output: 当前调度步生成的 SchedulerOutput 调度计划对象。
+
+        返回:
+            ModelRunnerOutput | None: rank 0 返回包含采样结果及已完成传输任务 ID 的输出对象；
+                                      非 rank 0 子进程通常返回 None。
+        """
+        # ==================== 1. 未启用 CPU KV Offload 的快速路径 ====================
         worker = self.kv_worker
         if worker is None:
+            # 未配置 CPU 卸载工作器时，直接执行标准的批次前向推理与采样
             return self._execute_batch(output)
+
+        # ==================== 2. 前向计算前的 KV 传输同步（flush & loads） ====================
+        # 处理本步前向计算前的异步传输依赖：
+        # - flush: 同步等待与本步写入/抢占存在冲突的旧 Store（GPU -> Host）任务完成
+        # - loads: 发起/等待本步所需的 Load（Host -> GPU）任务，确保目标 KV 数据已就位
         worker.before(output.offload)
+
+        # ==================== 3. 执行模型前向传播与采样 ====================
+        # 此时所需的 Host KV 已加载到 GPU，且冲突的旧 Store 已同步完成，可以安全地读写 GPU KV Cache
         result = self._execute_batch(output)
+
+        # ==================== 4. 前向计算后的异步卸载与状态回收（stores & poll） ====================
+        # - 异步发起本步新规划的 Store（GPU -> Host）任务
+        # - 轮询（poll）并收集已完成的异步传输任务 job_id 列表 done
+        # - idle=True（本步没有任何 token 需要计算，可能正在等待远端 KV 加载）时，
+        #   worker 通常会适当阻塞/等待以尽快推进并回报已完成的 Load 任务
         done = worker.after(output.offload, idle=output.total_num_scheduled_tokens == 0)
+
+        # ==================== 5. 回传已完成的传输任务 ID ====================
+        # 仅在有返回值（通常是主进程 rank 0）时，将已完成的 job_id 列表挂载到结果上，
+        # 供上层调度器在 update_from_output() 中释放 Host 锁/唤醒等待远端 KV 的序列
         if result is not None:
             result.completed_jobs = done
+
         return result
 
     def _execute_batch(self, output: SchedulerOutput) -> ModelRunnerOutput | None:
@@ -443,35 +547,74 @@ class ModelRunner:
         finally:
             reset_context()
 
-    @torch.inference_mode()
+    @torch.inference_mode()  # 关闭梯度计算和 autograd 记录，减少显存和 CPU 开销
     def capture_cudagraph(self):
         config = self.config
         hf_config = config.hf_config
-        max_bs = min(self.config.max_num_seqs, 512)
-        max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
-        input_ids = torch.zeros(max_bs, dtype=torch.int64)
-        positions = torch.zeros(max_bs, dtype=torch.int64)
-        slot_mapping = torch.full((max_bs,), -1, dtype=torch.int32)
-        context_lens = torch.zeros(max_bs, dtype=torch.int32)
-        block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
-        outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        buckets = [1, 2, 4, 8, *range(16, max_bs, 16)]
-        self.graph_bs = [bs for bs in buckets if bs < max_bs] + [max_bs]
-        self.graphs = {}
-        self.graph_pool = None
 
+        # 1. 计算本次需要支持的最大 Batch Size 和每个序列最多占用的 KV block 数
+        # 通常 Decode 阶段并发不会无限大，这里将 CUDA Graph 覆盖的上限截断在 512
+        max_bs = min(self.config.max_num_seqs, 512)
+        # 向上取整：(max_model_len + block_size - 1) // block_size
+        max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
+
+        # 2. 预分配固定地址的静态 Buffer（Static Tensors）
+        # CUDA Graph 录制的是内核指针和内存地址，replay 时必须复用同一批显存地址，
+        # 因此这里按 max_bs 一次性开好最大空间，不同 bs 直接通过切片 [:bs] 复用前缀。
+        # (注：此处默认 default device 为 cuda，所以创建的张量位于 GPU 上)
+        input_ids = torch.zeros(max_bs, dtype=torch.int64)        # 当前步输入的 token id
+        positions = torch.zeros(max_bs, dtype=torch.int64)        # 每个 token 对应的位置编码索引
+        # slot_mapping 记录当前 token 要写入 KV Cache 的物理槽位；填 -1 表示无效/跳过写入（安全占位）
+        slot_mapping = torch.full((max_bs,), -1, dtype=torch.int32)
+        context_lens = torch.zeros(max_bs, dtype=torch.int32)     # 每条序列当前的上下文长度
+        block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)  # PagedAttention 页表
+        outputs = torch.zeros(max_bs, hf_config.hidden_size)      # 模型前向输出（hidden states）
+
+        # 3. 构造分桶（Bucket）的 Batch Size 列表
+        # 小 batch 加密（1, 2, 4, 8）减少 padding 浪费，大 batch 按 16 递增减少图的数量和显存占用
+        buckets = [1, 2, 4, 8, *range(16, max_bs, 16)]
+        # 过滤掉 >= max_bs 的档位，并强制把 max_bs 本身加到末尾
+        self.graph_bs = [bs for bs in buckets if bs < max_bs] + [max_bs]
+        self.graphs = {}       # 保存 {bs: CUDAGraph} 的映射
+        self.graph_pool = None # 所有 graph 共享的显存池句柄，避免每个 graph 重复申请中间激活显存
+
+        # 4. 从大到小（reversed）遍历每个 bs 进行录制
+        # 关键原因：先录制最大的 max_bs，它申请的 graph_pool（中间激活空间）是最大的；
+        # 后续更小的 bs 复用这个 pool 时，空间一定够用，不会触发二次扩容或浪费显存。
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
-            set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
-            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
+
+            # 设置全局上下文：is_prefill=False 表示 Decode 阶段，绑定当前 bs 对应的静态 Buffer 切片
+            set_context(
+                False,
+                slot_mapping=slot_mapping[:bs],
+                context_lens=context_lens[:bs],
+                block_tables=block_tables[:bs],
+            )
+
+            # Warmup（预热）：先正常跑一遍前向
+            # 目的：触发 CUDA context 初始化、cuBLAS/Triton kernel 的 JIT 编译/算法选择以及显存分配，
+            # 防止这些一次性动作被错误地录进 CUDA Graph 里导致报错。
+            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])  # warmup
+
+            # Capture（录制）：在上下文管理器内执行的所有 GPU kernel 发射都会被记录到 graph 中
+            # 第二个参数传入 self.graph_pool，实现跨图共享临时显存
             with torch.cuda.graph(graph, self.graph_pool):
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
+                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])  # capture
+
+            # 如果是第一个录制的图（即最大的 max_bs），提取它的内存池句柄供后续所有小图复用
             if self.graph_pool is None:
                 self.graph_pool = graph.pool()
+
             self.graphs[bs] = graph
+            # 等待当前录制相关流上的 GPU 操作全部完成，确保状态干净后再进入下一个 bs
             torch.cuda.synchronize()
+            # 清理全局上下文，避免残留的切片引用影响后续执行
             reset_context()
 
+        # 5. 保存所有静态 Buffer 的引用
+        # 推理时只需把真实 batch 数据 copy_ 到这些 tensor 的 [:bs] 切片中，
+        # 然后调用 self.graphs[target_bs].replay()，最后从 outputs[:bs] 取回结果即可。
         self.graph_vars = dict(
             input_ids=input_ids,
             positions=positions,
